@@ -287,6 +287,49 @@ def set_mega_moe_cuda_graph_num_tokens(num_tokens: int) -> None:
             graph_num_tokens.fill_(num_tokens)
 
 
+def _w4a8_fixed_decode_capacity(
+    *,
+    num_experts: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_ranks: int,
+) -> Optional[int]:
+    if not _is_hcu or not envs.SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE.get():
+        return None
+    if (hidden, intermediate_hidden, num_topk) != (5120, 2304, 6):
+        return None
+    if (num_ranks, num_experts) not in ((8, 384), (16, 384), (32, 384), (32, 448)):
+        return None
+    if os.environ.get("DG_W4A8_MLS") == "0":
+        return None
+    if os.environ.get("DG_W4A8_MLS_DECODE") in ("0", "1"):
+        return None
+    if os.environ.get("DG_W4A8_MLS_DECODE_BF16") == "0":
+        return None
+    impl = os.environ.get("DG_W4A8_MLS_DECODE_IMPL") or "opt"
+    if impl not in ("opt", "original"):
+        raise ValueError("DG_W4A8_MLS_DECODE_IMPL must be opt or original")
+    from hcu_sglang.utils.detection import get_gcn_arch
+
+    if get_gcn_arch().split(":", 1)[0] != "gfx938":
+        return None
+    if torch.cuda.get_device_properties(0).multi_processor_count != 72:
+        return None
+    return 192
+
+
+def _w4a8_decode_batch(forward_batch: Optional[ForwardBatch]) -> bool:
+    if get_is_capture_mode():
+        return True
+    if forward_batch is None or forward_batch.is_extend_in_batch:
+        return False
+    mode = forward_batch.global_forward_mode
+    if mode is None:
+        mode = forward_batch.forward_mode
+    return mode.is_decode_or_idle() or mode.is_target_verify()
+
+
 def _apply_mega_moe_dg_env() -> None:
     """Forward sglang's FP4/MXF4 opt-in flags to DeepGEMM via env vars.
 
@@ -820,6 +863,20 @@ def run_mega_routed_experts(
             f"{num_max_tokens_per_rank}; raise the env var or lower "
             f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
         )
+        if (
+            runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+            and getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
+            and _w4a8_decode_batch(forward_batch)
+        ):
+            fixed_capacity = _w4a8_fixed_decode_capacity(
+                num_experts=num_experts,
+                num_topk=top_k,
+                hidden=hidden_size,
+                intermediate_hidden=intermediate_size,
+                num_ranks=ep_group.size(),
+            )
+            if fixed_capacity is not None and dispatch_num_tokens <= fixed_capacity:
+                num_max_tokens_per_rank = fixed_capacity
         cuda_graph_max_tokens_per_rank = (
             _get_hcu_cuda_graph_max_tokens_per_rank(
                 num_max_tokens_per_rank,

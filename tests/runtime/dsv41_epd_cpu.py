@@ -529,6 +529,16 @@ class EpdCpuTests(unittest.TestCase):
         self.assertFalse(supports_topology())
         pp.world_size = parallel.attn_cp_size = 1
         disagg.disaggregation_mode = "null"
+        mega = S(is_none=lambda: False, is_deepep=lambda: False, is_megamoe=lambda: True)
+        topo = S(pp_group=pp, attn_cp_size=1, attn_tp_size=1, attn_dp_size=32, tp_size=32)
+        with patch.dict(namespace, get_parallel=lambda: topo, get_moe_a2a_backend=lambda: mega):
+            self.assertTrue(supports_topology())
+            topo.attn_dp_size = 16
+            self.assertFalse(supports_topology())
+            topo.attn_dp_size = 32
+            disagg.disaggregation_mode = "decode"
+            self.assertFalse(supports_topology())
+            disagg.disaggregation_mode = "null"
         for config in (S(model_type="deepseek_v4", vision_n_layers=0),
                        S(model_type="deepseek_v41", vision_n_layers=0, language_model_only=True)):
             self.assertIsNone(Body(config).engram_hasher.image_token_id)

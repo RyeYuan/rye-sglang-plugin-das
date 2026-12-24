@@ -1955,6 +1955,11 @@ def _supports_v41_vision_topology() -> bool:
             return (backend.is_none() or backend.is_deepep() or backend.is_megamoe()) and (
                 parallel.attn_cp_size == 1 or is_dsa_prefill_cp_round_robin_split()
             )
+        if mode == "null" and backend.is_megamoe():
+            return (
+                parallel.attn_cp_size == parallel.attn_tp_size == 1
+                and parallel.attn_dp_size == parallel.tp_size == 32
+            )
     return (
         parallel.attn_cp_size == 1
         and (

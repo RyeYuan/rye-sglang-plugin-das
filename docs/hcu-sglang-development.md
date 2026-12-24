@@ -8848,3 +8848,25 @@ BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成
 - 插件分支已基于 `upstream/release/sglang_v0.5.22`（`2987e69`，含 PR #347 `376b994`）重放全部 5 笔本地提交（保留 PR #347 的 verify dedup / candidate TopK / EPLB waterfill 及本地 draft static EPLB、mHC `tf32`、hybrid GEMM、DeepGEMM FP4 与 AITER PR #60 gather）。
 - `SGLANG_DSV41_SWIGLU_QUANT_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：迁移 LightOp PR #261（`c7a7524a`）多波 `d=2304` SwiGLU INT8 量化算子至 `aiter-das`（`module_dsv4_swiglu_quant`），通过 `hcu_sglang/layers/moe/swiglu_quant_backend.py` 保留 `lightop` 路径。
 - 迁移 LightOp PR #261 + `lightop-mhc-c7a7524a.patch`（`packed120::hc_boundary_v8_18` 与 `sinkhorn_int8_gfx938_q11`）至 `aiter-das`（`module_dsv4_mhc_gfx938`），插件内 `mhc.py` 与 `mhc_boundary_hip.py` 直接路由至 `aiter.ops.dsv4_mhc_gfx938`（不保留 `lightop` mHC 路径），由 `SGLANG_HCU_DSV41_MHC_BLOCK32`、`SGLANG_HCU_LIGHTOP_MHC_BOUNDARY`、`SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN` 与 `SGLANG_HCU_MHC_PACK120` 控制。
+- 已完成 CPU 分派与回退测试、Triton 解释器新旧实现对照和 gfx938 离线编译。整理后的代码尚未在双机执行。72 CU 的算法表、数值和性能需要在目标环境验证。
+
+## 2026-12-23 W4A8 MegaMoE 固定槽位 Decode 接入
+
+> 本节记录早期实验。当前版本的默认开关、容量和 EP32 支持范围见下一节。
+
+- 来源为 deepgemm-das `e0da637`（`csrc/megamoe/kernels/w4a8_mls/decode_fixed.cuh`，rank 聚合 push 分发与 K128 持久 GEMM，216 个常驻 CTA）。该实现由 DeepGEMM 自行选择：`w4a8_mls_launch` 在 `DG_W4A8_MLS_DECODE_IMPL` 非 `original`、存在 `fixed_buf`、`fast_math`、BF16 peer return、72 CU 且 `fixed::supports` 通过时启用，否则回到原 Decode4W。
+- 插件侧唯一的接入点是缓冲区容量。`fixed::supports` 只接受 `hidden=5120`、`intermediate=2304`、384 专家、top-6，且每 rank 容量恰为 EP8 192 或 EP16 128；而 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK` 官方默认为 8192，`W4A8Mls` 用它作 `t_max` 分配固定槽位。容量不符时 `fixed_buf` 不分配，内核永不选中。
+- [MegaMoE 前向](../hcu_sglang/layers/moe/mega_moe.py) 新增 `_w4a8_fixed_decode_capacity`，在 `SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE=1` 且设备为 gfx938 / 72 CU、形状与 EP 规模匹配时返回该容量，仅在本批 `dispatch_num_tokens` 不超过该容量时用于构建 `deep_gemm` W4A8 缓冲区。其余情况保持原容量与原内核。
+- 同时拒绝会使内核失效的组合：显式 `DG_W4A8_MLS_DECODE_IMPL=original`、`DG_W4A8_MLS_DECODE` 为 0 或 1、`DG_W4A8_MLS_DECODE_BF16=0` 时报错，避免只缩小容量而不启用内核。
+- 插件默认关闭，未设开关时分派与容量完全不变。已完成 L0 门禁、`py_compile` 与 [选择器单测](../tests/test_w4a8_fixed_decode_selector.py)（本机无 torch，按既有约定由 `HCU_PLUGIN_RUN_LAYER_FIX_TESTS=1` 在容器内执行）。
+- 未验证项：真实 gfx938 上的内核选中、数值一致性与端到端性能；需要重建包含 `e0da637` 的 DeepGEMM wheel，并在目标 EP8/EP16 Decode 服务上核对 trace 中出现 `w4a8_mls_decode_4w_opt_fixed_kernel`。EP8 容量 192 会将该缓冲区的每 rank token 上限降到 192，需与 `--cuda-graph-max-bs-decode` 等参数一并确认。
+
+## 2026-12-24 W4A8 MegaMoE 双节点 R64 Decode
+
+- 配套版本为 SGLang v0.5.22（`baa9bef`）和 [DeepGEMM `67ce9a5`](https://github.com/leetkaiwang/deepgemm-das/commit/67ce9a548882fc331b5f115d07a37180eecd45ca)。两节点需使用同一版本的插件和 DeepGEMM。
+- 本条更新 12 月 23 日的接入约定。配套 DeepGEMM 增加 EP32 Fabric 和连续八组 M64 的 GEMM1 调度。插件按 gfx938、72 CU、5120/2304、top-6 和物理专家数选择路径。384 专家支持 EP8、EP16 和 EP32，448 专家只用于 EP32 的 384+64 配置。
+- 在两节点进程启动前统一设置 `SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm`、`DG_MEGA_PEER_MEMORY=fabric`、`DG_W4A8_MLS=1`、`DG_W4A8_MLS_DECODE=4`、`DG_W4A8_MLS_DECODE_MAX_CAPACITY=192`、`DG_W4A8_MLS_DECODE_BF16=1` 和 `DG_W4A8_FAST_MATH=1`。插件默认启用容量选择。未指定 `DG_W4A8_MLS_DECODE_IMPL` 时使用 opt，设为 original 后重启并重新捕图即可对照。两者采用相同的 192 行解码容量，只有 opt 分配额外的固定槽位。显式设置 `SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE=0` 关闭插件容量选择。
+- 图捕获、解码、验证和同步空闲批按全局最大行数判断。长提示预填充使用独立大缓冲区。统一服务的 PP1、TP32、DP32、注意力 TP1 和 CP1 拓扑允许 MegaMoE 加载 V4.1 视觉塔，分离式 decode 的原有限制不变。
+- 已在双节点执行选择器单测，核对 EP32 的 448 专家独立图回放。48 行及 96 行输入下两种内核逐位一致，覆盖专家 447 的热点场景。视觉拓扑构造测试通过。独立回放不代表端到端吞吐或多模态输出质量，其他并行拓扑的服务未在本轮测试。
+- 统一服务预热时部分 rank 的本地 token 数为零。MLS 仍需在同一流执行 prepare 与 launch，故向预处理传入形状为 `[0, topk]` 的 int32 索引和 float32 权重。新增空闲 rank 的顺序与形状测试。
+- 两节点容器各通过 8 项选择器与空闲 rank 测试。统一服务实测 EP32、R64、BS8 和 BS16，分配 192 行解码容量与 4096 行预填充容量。长上下文测试采用静态显存比例 0.40、SWA 比例 0.01。原路径与 opt 分别捕获 288 和 216 个 CTA，48 和 96 行均命中。v7 四个窗口各 18 秒以上，未替换请求，32 个 rank 无预填充或 eager 计数增长。单次配对的 C256 与 C512 解码步长由 55.81、66.04 ms 降至 49.42、60.00 ms。未验证生成质量或其他服务拓扑。
