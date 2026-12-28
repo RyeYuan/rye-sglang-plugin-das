@@ -30,28 +30,45 @@ class W4A8FixedDecodeSelectorTests(unittest.TestCase):
         base.update(changes)
         return base
 
-    def call(self, **changes):
+    def call(self, cu_count=72, device_index=0, **changes):
         from hcu_sglang.utils import detection
 
         with patch.object(M, "_is_hcu", True), patch.object(
             detection, "get_gcn_arch", return_value="gfx938:sramecc+:xnack-"
         ), patch.object(
+            M.torch.cuda, "current_device", return_value=device_index
+        ), patch.object(
             M.torch.cuda, "get_device_properties"
         ) as props:
-            props.return_value.multi_processor_count = 72
-            return M._w4a8_fixed_decode_capacity(**self.shape(**changes))
+            props.return_value.multi_processor_count = cu_count
+            out = M._w4a8_fixed_decode_capacity(**self.shape(**changes))
+            if props.called:
+                props.assert_called_with(device_index)
+            return out
 
-    def test_default_and_original_use_the_same_capacity(self):
+    def test_default_is_disabled(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE", None)
+            self.assertIsNone(self.call(num_ranks=32, num_experts=416, cu_count=64))
+            self.assertIsNone(self.call(num_ranks=32, num_experts=448, cu_count=72))
+
+    def test_enabled_and_original_use_the_same_capacity(self):
+        with patch.dict(
+            os.environ, {"SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE": "1"}, clear=False
+        ):
             for variant in (None, "opt", "original"):
                 if variant is None:
                     os.environ.pop("DG_W4A8_MLS_DECODE_IMPL", None)
                 else:
                     os.environ["DG_W4A8_MLS_DECODE_IMPL"] = variant
-                for ep, experts in ((8, 384), (16, 384), (32, 384), (32, 448)):
-                    self.assertEqual(self.call(num_ranks=ep, num_experts=experts), 192)
+                for cu_count in (64, 72):
+                    for ep, experts in ((8, 384), (16, 384), (32, 384), (32, 416), (32, 448)):
+                        self.assertEqual(
+                            self.call(num_ranks=ep, num_experts=experts, cu_count=cu_count, device_index=3),
+                            192,
+                        )
                 self.assertIsNone(self.call(num_ranks=16, num_experts=448))
+                self.assertIsNone(self.call(num_ranks=16, num_experts=416))
 
     def test_batch_mode(self):
         from types import SimpleNamespace
@@ -69,6 +86,15 @@ class W4A8FixedDecodeSelectorTests(unittest.TestCase):
             self.assertTrue(M._w4a8_decode_batch(batch))
             batch.is_extend_in_batch = True
             self.assertFalse(M._w4a8_decode_batch(batch))
+            self.assertFalse(M._w4a8_decode_batch(None))
+        with patch.object(M, "get_is_capture_mode", return_value=True):
+            extend_batch = SimpleNamespace(is_extend_in_batch=False, global_forward_mode=ForwardMode.EXTEND,
+                                           forward_mode=ForwardMode.EXTEND)
+            self.assertFalse(M._w4a8_decode_batch(extend_batch))
+            decode_batch = SimpleNamespace(is_extend_in_batch=False, global_forward_mode=ForwardMode.DECODE,
+                                           forward_mode=ForwardMode.DECODE)
+            self.assertTrue(M._w4a8_decode_batch(decode_batch))
+            self.assertTrue(M._w4a8_decode_batch(None))
 
     def test_unsupported_ep_and_shape_fall_through(self):
         with patch.dict(
@@ -93,8 +119,15 @@ class W4A8FixedDecodeSelectorTests(unittest.TestCase):
                 self.assertIsNone(M._w4a8_fixed_decode_capacity(**self.shape()))
             with patch.object(M, "_is_hcu", True), patch.object(
                 detection, "get_gcn_arch", return_value="gfx938"
-            ), patch.object(M.torch.cuda, "get_device_properties") as props:
+            ), patch.object(M.torch.cuda, "current_device", return_value=1), patch.object(
+                M.torch.cuda, "get_device_properties"
+            ) as props:
                 props.return_value.multi_processor_count = 64
+                self.assertEqual(M._w4a8_fixed_decode_capacity(**self.shape()), 192)
+                props.assert_called_with(1)
+                props.return_value.multi_processor_count = 72
+                self.assertEqual(M._w4a8_fixed_decode_capacity(**self.shape()), 192)
+                props.return_value.multi_processor_count = 80
                 self.assertIsNone(M._w4a8_fixed_decode_capacity(**self.shape()))
 
     def test_explicit_disable(self):
@@ -109,7 +142,14 @@ class W4A8FixedDecodeSelectorTests(unittest.TestCase):
                 self.assertIsNone(self.call())
 
     def test_unknown_variant(self):
-        with patch.dict(os.environ, {"DG_W4A8_MLS_DECODE_IMPL": "typo"}):
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE": "1",
+                "DG_W4A8_MLS_DECODE_IMPL": "typo",
+            },
+            clear=False,
+        ):
             with self.assertRaisesRegex(ValueError, "DG_W4A8_MLS_DECODE_IMPL"):
                 self.call()
 

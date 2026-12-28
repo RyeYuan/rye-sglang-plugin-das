@@ -323,7 +323,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_NPU_FUSED_MOE_MODE": (EnvInt, 1),
     "SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS": (EnvBool, False),
     "SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_MXF4_KIND": (EnvBool, False),
-    "SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE": (EnvBool, True),
+    "SGLANG_HCU_W4A8_MEGA_MOE_FIXED_DECODE": (EnvBool, False),
     "SGLANG_OPT_DPSK_V4_RADIX": (EnvBool, True),
     "SGLANG_OPT_FIX_MEGA_MOE_MEMORY": (EnvBool, False),
     "SGLANG_OPT_SWA_EVICT_DROP_PAGE_MARGIN": (EnvBool, False),

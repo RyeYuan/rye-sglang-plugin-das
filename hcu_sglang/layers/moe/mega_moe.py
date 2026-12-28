@@ -299,7 +299,7 @@ def _w4a8_fixed_decode_capacity(
         return None
     if (hidden, intermediate_hidden, num_topk) != (5120, 2304, 6):
         return None
-    if (num_ranks, num_experts) not in ((8, 384), (16, 384), (32, 384), (32, 448)):
+    if (num_ranks, num_experts) not in ((8, 384), (16, 384), (32, 384), (32, 416), (32, 448)):
         return None
     if os.environ.get("DG_W4A8_MLS") == "0":
         return None
@@ -314,15 +314,15 @@ def _w4a8_fixed_decode_capacity(
 
     if get_gcn_arch().split(":", 1)[0] != "gfx938":
         return None
-    if torch.cuda.get_device_properties(0).multi_processor_count != 72:
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count not in (64, 72):
         return None
     return 192
 
 
 def _w4a8_decode_batch(forward_batch: Optional[ForwardBatch]) -> bool:
-    if get_is_capture_mode():
-        return True
-    if forward_batch is None or forward_batch.is_extend_in_batch:
+    if forward_batch is None:
+        return get_is_capture_mode()
+    if forward_batch.is_extend_in_batch:
         return False
     mode = forward_batch.global_forward_mode
     if mode is None:
