@@ -17,9 +17,366 @@ from sglang.srt.managers import schedule_batch as SB
 from hcu_sglang.encoder_swa_replay import resets_swa_window
 from sglang.srt.runtime_context import get_platform
 from hcu_sglang.cp_token_counts import folded_replay_rows
+import atexit
+import ctypes
+import fcntl
+import mmap
+import os
+import socket
+import struct
+import time
 from hcu_sglang.utils.detection import is_hcu
 
 _NATIVE_INFO = [N.MLPSyncBatchInfo]
+
+_HIER_CPU_SYNC_STATES: dict[tuple, object] = {}
+_HIER_CPU_SYNC_INIT_SEQ = 0
+
+
+def _hier_cpu_sync_enabled() -> bool:
+    return (
+        is_hcu()
+        and os.environ.get("SGLANG_HCU_MLP_SYNC_HIER_CPU", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+
+
+def _resolve_iface_ip(ifname: str) -> str:
+    if ifname:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                packed = fcntl.ioctl(
+                    sock.fileno(),
+                    0x8915,
+                    struct.pack("256s", ifname[:15].encode("utf-8")),
+                )
+                return socket.inet_ntoa(packed[20:24])
+            finally:
+                sock.close()
+        except OSError:
+            pass
+    env_ip = os.environ.get("SGLANG_HOST_IP", "").strip()
+    if env_ip:
+        return env_ip
+    return socket.gethostbyname(socket.gethostname())
+
+
+def _tune_low_latency_tcp(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    quickack = getattr(socket, "TCP_QUICKACK", None)
+    if quickack is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+        except OSError:
+            pass
+    busy_poll = getattr(socket, "SO_BUSY_POLL", None)
+    if busy_poll is not None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, busy_poll, 50)
+        except OSError:
+            pass
+
+
+def _rearm_quickack(sock: socket.socket) -> None:
+    quickack = getattr(socket, "TCP_QUICKACK", None)
+    if quickack is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, quickack, 1)
+        except OSError:
+            pass
+
+
+def _recv_exact(sock: socket.socket, buf: bytearray) -> None:
+    mv = memoryview(buf)
+    total = len(buf)
+    got = 0
+    while got < total:
+        n = sock.recv_into(mv[got:], total - got)
+        if n <= 0:
+            raise RuntimeError("hierarchical MLP sync peer closed connection")
+        got += n
+        _rearm_quickack(sock)
+
+
+def _poll_seq_eq(seq_obj: ctypes.c_int64, target: int) -> None:
+    if seq_obj.value == target:
+        return
+    t0 = time.perf_counter()
+    t_spin = t0 + 0.003
+    t_med = t0 + 0.020
+    while seq_obj.value != target:
+        now = time.perf_counter()
+        if now < t_spin:
+            continue
+        if now < t_med:
+            time.sleep(0.00005)
+        else:
+            time.sleep(0.0002)
+
+
+def _poll_all_seq_eq(seq_objs: list[ctypes.c_int64], target: int) -> None:
+    pending = [s for s in seq_objs if s.value != target]
+    if not pending:
+        return
+    t0 = time.perf_counter()
+    t_spin = t0 + 0.003
+    t_med = t0 + 0.020
+    while pending:
+        pending = [s for s in pending if s.value != target]
+        if not pending:
+            break
+        now = time.perf_counter()
+        if now < t_spin:
+            continue
+        if now < t_med:
+            time.sleep(0.00005)
+        else:
+            time.sleep(0.0002)
+
+
+def _init_hier_cpu_sync_state(
+    group: N.torch.distributed.ProcessGroup,
+    world_size: int,
+    width: int,
+):
+    global _HIER_CPU_SYNC_INIT_SEQ
+    _HIER_CPU_SYNC_INIT_SEQ += 1
+    init_seq = _HIER_CPU_SYNC_INIT_SEQ
+    my_rank = N.torch.distributed.get_rank(group)
+    my_host = socket.gethostname()
+    my_ip = _resolve_iface_ip(os.environ.get("GLOO_SOCKET_IFNAME", "roce01").strip())
+    my_pid = os.getpid()
+
+    meta: list = [None] * world_size
+    N.torch.distributed.all_gather_object(
+        meta, (my_host, my_ip, my_rank, my_pid), group=group
+    )
+
+    by_host: dict[str, list[tuple[str, str, int, int]]] = {}
+    for item in meta:
+        by_host.setdefault(item[0], []).append(item)
+    host_names = sorted(by_host.keys())
+    if len(host_names) not in (1, 2):
+        return None
+    for h in host_names:
+        by_host[h].sort(key=lambda x: x[2])
+
+    my_node_idx = host_names.index(my_host)
+    local_entries = by_host[my_host]
+    local_ranks = [e[2] for e in local_entries]
+    local_size = len(local_ranks)
+    my_local_idx = local_ranks.index(my_rank)
+    leaders = [by_host[h][0][2] for h in host_names]
+    leader_ips = [by_host[h][0][1] for h in host_names]
+    leader0_pid = by_host[host_names[0]][0][3]
+    is_leader = my_rank == leaders[my_node_idx]
+
+    row_bytes = width * 8
+    row_stride = ((row_bytes + 63) // 64) * 64
+    in_seq_off = 0
+    in_data_off = local_size * 64
+    out_seq_off = in_data_off + local_size * row_stride
+    out_data_off = out_seq_off + 64
+    total_size = out_data_off + world_size * row_bytes
+    shm_path = f"/dev/shm/hcu_mlpsync_{leader0_pid}_{world_size}_{width}_{init_seq}"
+
+    listen_sock = None
+    listen_port = 0
+    if is_leader:
+        if os.path.exists(shm_path):
+            os.unlink(shm_path)
+        fd_init = os.open(shm_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.ftruncate(fd_init, total_size)
+            mm_init = mmap.mmap(fd_init, total_size)
+            try:
+                mm_init[:] = b"\x00" * total_size
+            finally:
+                mm_init.close()
+        finally:
+            os.close(fd_init)
+        if len(host_names) == 2 and my_node_idx == 0:
+            listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listen_sock.bind((my_ip, 0))
+            listen_sock.listen(1)
+            listen_port = listen_sock.getsockname()[1]
+
+    ports: list = [None] * world_size
+    N.torch.distributed.all_gather_object(ports, listen_port, group=group)
+
+    fd = os.open(shm_path, os.O_RDWR)
+    mm = mmap.mmap(fd, total_size)
+    mv = memoryview(mm)
+
+    in_seqs = [
+        ctypes.c_int64.from_buffer(mm, in_seq_off + i * 64) for i in range(local_size)
+    ]
+    in_data_mvs = [
+        mv[in_data_off + i * row_stride : in_data_off + i * row_stride + row_bytes]
+        for i in range(local_size)
+    ]
+    out_seq = ctypes.c_int64.from_buffer(mm, out_seq_off)
+    out_data_mv = mv[out_data_off : out_data_off + world_size * row_bytes]
+    out_rank_mvs = [
+        mv[out_data_off + r * row_bytes : out_data_off + (r + 1) * row_bytes]
+        for r in range(world_size)
+    ]
+
+    peer_sock = None
+    remote_ranks: list[int] = []
+    send_buf = bytearray()
+    recv_buf = bytearray()
+    if len(host_names) == 2:
+        remote_node_idx = 1 - my_node_idx
+        remote_ranks = [e[2] for e in by_host[host_names[remote_node_idx]]]
+        if is_leader:
+            if my_node_idx == 0:
+                assert listen_sock is not None
+                listen_sock.settimeout(30.0)
+                peer_sock, _ = listen_sock.accept()
+                peer_sock.settimeout(None)
+                listen_sock.close()
+                listen_sock = None
+            else:
+                leader0_port = int(ports[leaders[0]])
+                deadline = time.monotonic() + 30.0
+                while True:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        s.connect((leader_ips[0], leader0_port))
+                        peer_sock = s
+                        break
+                    except OSError:
+                        s.close()
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+            _tune_low_latency_tcp(peer_sock)
+            send_buf = bytearray(local_size * row_bytes)
+            recv_buf = bytearray(len(remote_ranks) * row_bytes)
+
+    def _cleanup() -> None:
+        try:
+            if peer_sock is not None:
+                peer_sock.close()
+        except OSError:
+            pass
+        try:
+            if listen_sock is not None:
+                listen_sock.close()
+        except OSError:
+            pass
+        try:
+            mm.close()
+        except (BufferError, ValueError, OSError):
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if is_leader:
+            try:
+                os.unlink(shm_path)
+            except OSError:
+                pass
+
+    atexit.register(_cleanup)
+
+    return {
+        "world_size": world_size,
+        "width": width,
+        "row_bytes": row_bytes,
+        "local_ranks": local_ranks,
+        "remote_ranks": remote_ranks,
+        "my_local_idx": my_local_idx,
+        "is_leader": is_leader,
+        "in_seqs": in_seqs,
+        "in_data_mvs": in_data_mvs,
+        "out_seq": out_seq,
+        "out_data_mv": out_data_mv,
+        "out_rank_mvs": out_rank_mvs,
+        "peer_sock": peer_sock,
+        "send_buf": send_buf,
+        "recv_buf": recv_buf,
+        "send_mv": memoryview(send_buf),
+        "mm": mm,
+        "fd": fd,
+        "shm_path": shm_path,
+        "step": 0,
+    }
+
+
+def _hier_cpu_exchange_sync_rows(
+    global_flat: N.torch.Tensor,
+    local_row: N.torch.Tensor,
+    group: N.torch.distributed.ProcessGroup,
+) -> bool:
+    if (
+        local_row.device.type != "cpu"
+        or global_flat.device.type != "cpu"
+        or local_row.dtype != N.torch.int64
+        or global_flat.dtype != N.torch.int64
+        or not local_row.is_contiguous()
+        or not global_flat.is_contiguous()
+    ):
+        return False
+    world_size = N.torch.distributed.get_world_size(group)
+    width = local_row.numel()
+    if world_size <= 1 or width <= 0 or global_flat.numel() != world_size * width:
+        return False
+    key = (id(group), world_size, width)
+    state = _HIER_CPU_SYNC_STATES.get(key)
+    if key not in _HIER_CPU_SYNC_STATES:
+        state = _init_hier_cpu_sync_state(group, world_size, width)
+        _HIER_CPU_SYNC_STATES[key] = state
+    if state is None:
+        return False
+
+    step = state["step"] + 1
+    state["step"] = step
+    my_local_idx = state["my_local_idx"]
+    row_bytes = state["row_bytes"]
+
+    state["in_data_mvs"][my_local_idx][:] = memoryview(
+        local_row.view(-1).numpy()
+    ).cast("B")
+    state["in_seqs"][my_local_idx].value = step
+
+    if state["is_leader"]:
+        _poll_all_seq_eq(state["in_seqs"], step)
+        local_ranks = state["local_ranks"]
+        in_data_mvs = state["in_data_mvs"]
+        out_rank_mvs = state["out_rank_mvs"]
+        peer_sock = state["peer_sock"]
+        if peer_sock is not None:
+            send_mv = state["send_mv"]
+            for i, gr in enumerate(local_ranks):
+                row_mv = in_data_mvs[i]
+                send_mv[i * row_bytes : (i + 1) * row_bytes] = row_mv
+                out_rank_mvs[gr][:] = row_mv
+            peer_sock.sendall(state["send_buf"])
+            _recv_exact(peer_sock, state["recv_buf"])
+            recv_mv = memoryview(state["recv_buf"])
+            for i, gr in enumerate(state["remote_ranks"]):
+                out_rank_mvs[gr][:] = recv_mv[i * row_bytes : (i + 1) * row_bytes]
+        else:
+            for i, gr in enumerate(local_ranks):
+                out_rank_mvs[gr][:] = in_data_mvs[i]
+        state["out_seq"].value = step
+    else:
+        _poll_seq_eq(state["out_seq"], step)
+
+    global_flat.view(-1).copy_(
+        N.torch.frombuffer(
+            state["out_data_mv"], dtype=N.torch.int64, count=world_size * width
+        )
+    )
+    return True
 
 
 @dataclass
@@ -973,6 +1330,10 @@ def exchange_sync_rows(
     local_row: N.torch.Tensor,
     group: N.torch.distributed.ProcessGroup,
 ) -> None:
+    if _hier_cpu_sync_enabled() and _hier_cpu_exchange_sync_rows(
+        global_flat, local_row, group
+    ):
+        return
     N.all_gather_single(global_flat, local_row, group=group)
 
 
