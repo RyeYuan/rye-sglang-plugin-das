@@ -9,9 +9,9 @@ import triton.language as tl
 @triton.jit
 def _sparse_prefill(
     Q, KV, IDS, LENGTHS, SINK, OUT, MAXIMUM, LSE,
-    Q_STRIDE_0: tl.constexpr, Q_STRIDE_1: tl.constexpr,
-    KV_STRIDE_0: tl.constexpr, IDX_STRIDE_0: tl.constexpr,
-    HEADS: tl.constexpr, TOPK: tl.constexpr, KV_ROWS: tl.constexpr,
+    Q_STRIDE_0, Q_STRIDE_1,
+    KV_STRIDE_0, IDX_STRIDE_0,
+    HEADS: tl.constexpr, TOPK, KV_ROWS,
     SCALE: tl.constexpr, HAS_LENGTHS: tl.constexpr, HAS_SINK: tl.constexpr,
     BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
 ):

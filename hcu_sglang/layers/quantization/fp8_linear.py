@@ -32,6 +32,140 @@ _sglang_enable_torch_compile = N.get_bool_env_var("SGLANG_ENABLE_TORCH_COMPILE")
 _DG_FP8_ALPHA = torch.tensor(1, dtype=torch.float32, device="cpu")
 _DG_FP8_BETA = torch.tensor(0, dtype=torch.float32, device="cpu")
 _DG_OP_FP8_GEMM = getattr(getattr(deepgemm, "op", None), "fp8_gemm", None)
+_DG_FP8_GEMM_NT = getattr(deepgemm, "fp8_gemm_nt", None)
+_IS_GFX946: bool | None = None
+
+
+def _is_gfx946(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    global _IS_GFX946
+    if _IS_GFX946 is None:
+        arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+        _IS_GFX946 = arch.split(":", 1)[0] == "gfx946"
+    return _IS_GFX946
+
+
+def _resolve_nk_weight(b_q: torch.Tensor, k: int) -> tuple[torch.Tensor, int]:
+    if b_q.shape[1] == k and (
+        b_q.is_contiguous()
+        or not (b_q.shape[0] == k and b_q.t().is_contiguous())
+    ):
+        b_nk = b_q if b_q.is_contiguous() else b_q.contiguous()
+        return b_nk, b_nk.shape[0]
+    b_t = b_q.t()
+    b_nk = b_t if b_t.is_contiguous() else b_t.contiguous()
+    return b_nk, b_nk.shape[0]
+
+
+def _align16(t: torch.Tensor) -> torch.Tensor:
+    if not t.is_contiguous() or (t.data_ptr() & 15) != 0:
+        return t.contiguous().clone()
+    return t
+
+
+def _deepgemm_gfx946_fp8_nt(
+    a_q: torch.Tensor,
+    a_s: torch.Tensor,
+    b_q: torch.Tensor,
+    b_s: torch.Tensor,
+    out: torch.Tensor,
+) -> bool:
+    if (
+        _DG_FP8_GEMM_NT is None
+        or a_q.dtype != torch.float8_e4m3fn
+        or b_q.dtype != torch.float8_e4m3fn
+        or a_s.dtype != torch.float32
+        or b_s.dtype != torch.float32
+        or out.dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return False
+    if b_q.dim() == 3:
+        if a_q.shape[1] == 0:
+            return True
+        if a_q.shape[2] % 32 != 0:
+            return False
+        for i in range(b_q.shape[0]):
+            if not _deepgemm_gfx946_fp8_nt(a_q[i], a_s[i], b_q[i], b_s[i], out[i]):
+                return False
+        return True
+    m, k = a_q.shape[0], a_q.shape[1]
+    if m == 0:
+        return True
+    if k % 32 != 0:
+        return False
+    b_nk, n = _resolve_nk_weight(b_q, k)
+    if (
+        m >= 1536
+        and m % 256 == 0
+        and k % 512 == 0
+        and n >= 256
+        and (n & (n - 1)) == 0
+        and ((m // 256) * (n // 256) < 64 or k > 16384)
+    ):
+        return False
+    if a_s.numel() == m:
+        sa = a_s.reshape(m)
+    elif a_s.numel() == 1:
+        sa = a_s.reshape(1).expand(m).contiguous()
+    else:
+        return False
+    if b_s.numel() == n:
+        sb = b_s.reshape(n)
+    elif b_s.numel() == 1:
+        sb = b_s.reshape(1).expand(n).contiguous()
+    else:
+        return False
+    a_in = _align16(a_q)
+    b_in = _align16(b_nk)
+    sa_in = _align16(sa)
+    sb_in = _align16(sb)
+    if out.dtype == torch.bfloat16 and out.is_contiguous() and (out.data_ptr() & 15) == 0:
+        _DG_FP8_GEMM_NT((a_in, sa_in), (b_in, sb_in), out)
+    else:
+        d_tmp = torch.empty((m, n), device=out.device, dtype=torch.bfloat16)
+        _DG_FP8_GEMM_NT((a_in, sa_in), (b_in, sb_in), d_tmp)
+        out.copy_(d_tmp)
+    return True
+
+
+def _scaled_mm_fp8_fallback(
+    a_q: torch.Tensor,
+    a_s: torch.Tensor,
+    b_q: torch.Tensor,
+    b_s: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    if b_q.dim() == 3:
+        for i in range(b_q.shape[0]):
+            _scaled_mm_fp8_fallback(a_q[i], a_s[i], b_q[i], b_s[i], out[i])
+        return
+    m, k = a_q.shape[0], a_q.shape[1]
+    if m == 0:
+        return
+    b_nk, n = _resolve_nk_weight(b_q, k)
+    scale_a = a_s.reshape(m, 1) if a_s.numel() == m else a_s.reshape(1, 1)
+    if out.dtype == torch.float32:
+        a_f32 = a_q.float() * scale_a
+        b_s_col = b_s.reshape(n, 1) if b_s.numel() == n else b_s.reshape(1, 1)
+        chunk = 4096
+        if n <= chunk:
+            b_f32 = b_nk.float()
+            b_f32.mul_(b_s_col)
+            torch.mm(a_f32, b_f32.t(), out=out)
+            return
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            b_f32 = b_nk[start:end].float()
+            b_f32.mul_(b_s_col[start:end] if b_s.numel() == n else b_s_col)
+            out[:, start:end].copy_(torch.mm(a_f32, b_f32.t()))
+        return
+    b_mat = b_nk.t()
+    scale_b = b_s.reshape(1, n) if b_s.numel() == n else b_s.reshape(1, 1)
+    res = torch._scaled_mm(
+        a_q, b_mat, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.bfloat16
+    )
+    out.copy_(res)
 
 
 def fast_fp8_gemm(
@@ -41,6 +175,11 @@ def fast_fp8_gemm(
     b_s: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
+    if a_q.is_cuda and a_q.dtype == torch.float8_e4m3fn and _is_gfx946(a_q.device):
+        if _deepgemm_gfx946_fp8_nt(a_q, a_s, b_q, b_s, out):
+            return
+        _scaled_mm_fp8_fallback(a_q, a_s, b_q, b_s, out)
+        return
     if _DG_OP_FP8_GEMM is not None and a_q.dtype == torch.float8_e4m3fn:
         if b_q.dim() == 3:
             batch = b_q.shape[0]

@@ -26,6 +26,12 @@ def around_custom_all_reduce(original, communicator, input):
     return original(communicator, input)
 
 
+def around_in_one_nvlink_domain(original, group, device):
+    if is_hcu():
+        return False
+    return original(group, device)
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -39,6 +45,12 @@ def register_hooks() -> None:
         "sglang.srt.distributed.device_communicators.custom_all_reduce."
         "dispatch_custom_allreduce",
         around_dispatch_custom_allreduce,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.distributed.device_communicators.custom_all_reduce_utils."
+        "in_one_nvlink_domain",
+        around_in_one_nvlink_domain,
         HookType.AROUND,
     )
 

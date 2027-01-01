@@ -30,6 +30,24 @@ def around_create_moe_runner(
     original: Callable[..., Any], quant_method, layer, moe_runner_config
 ) -> None:
     if not _requested_lightop():
+        if is_hcu() and type(quant_method).__name__ == "CompressedTensorsW8A8Fp8MoE":
+            from sglang.srt.layers.moe import (
+                MoeRunner,
+                MoeRunnerBackend,
+                get_moe_runner_backend,
+            )
+
+            if get_moe_runner_backend().is_deep_gemm():
+                from hcu_sglang.layers.moe.deepep_fp8 import (
+                    _use_hcu_legacy_channel_fp8_deepep,
+                )
+
+                if _use_hcu_legacy_channel_fp8_deepep(layer):
+                    quant_method.moe_runner_config = moe_runner_config
+                    quant_method.runner = MoeRunner(
+                        MoeRunnerBackend.DEEP_GEMM, moe_runner_config
+                    )
+                    return None
         return original(quant_method, layer, moe_runner_config)
 
     from hcu_sglang.layers.moe.lightop_runner import register_lightop_backend

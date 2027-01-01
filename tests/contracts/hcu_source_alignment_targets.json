@@ -317,6 +317,7 @@
     "sglang.srt.distributed.communication_op.tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group",
     "sglang.srt.distributed.device_communicators.custom_all_reduce.CustomAllreduce.custom_all_reduce",
     "sglang.srt.distributed.device_communicators.custom_all_reduce.dispatch_custom_allreduce",
+    "sglang.srt.distributed.device_communicators.custom_all_reduce_utils.in_one_nvlink_domain",
     "sglang.srt.distributed.device_communicators.quick_all_reduce.QuickAllReduce.init_quick_all_reduce",
     "sglang.srt.distributed.device_communicators.quick_all_reduce.QuickAllReduce.should_quick_allreduce",
     "sglang.srt.distributed.device_communicators.quick_all_reduce.qr_rocm_arch_available",

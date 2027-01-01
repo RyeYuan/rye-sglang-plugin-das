@@ -438,11 +438,16 @@ def _prepare_dsv4_channel_fp8_deepgemm_weights(
     w13 = layer.w13_weight
     w2 = layer.w2_weight
 
-    pack_fn = get_deepgemm_marlin_weight_pack_fn("fp8")
-
-    with torch.no_grad():
-        w13_deepgemm = pack_fn(w13).detach()
-        w2_deepgemm = pack_fn(w2).detach()
+    arch = getattr(torch.cuda.get_device_properties(w13.device), "gcnArchName", "")
+    if arch.split(":", 1)[0] == "gfx946":
+        with torch.no_grad():
+            w13_deepgemm = w13.contiguous().detach()
+            w2_deepgemm = w2.contiguous().detach()
+    else:
+        pack_fn = get_deepgemm_marlin_weight_pack_fn("fp8")
+        with torch.no_grad():
+            w13_deepgemm = pack_fn(w13).detach()
+            w2_deepgemm = pack_fn(w2).detach()
 
     self._register_runtime_buffer(layer, "w13_weight_deepgemm", w13_deepgemm)
     self._register_runtime_buffer(layer, "w2_weight_deepgemm", w2_deepgemm)
@@ -646,7 +651,7 @@ def forward_groupgemm_w8a8_fp8_masked(
     dispatch_output: DeepEPLLDispatchOutput,
 ):
 
-    hidden_states, hidden_states_scale, topk_ids, _, masked_m, expected_m = (
+    hidden_states, hidden_states_scale, topk_ids, _, masked_m, expected_m, *_ = (
         dispatch_output
     )
     comm_groups, m, k = hidden_states.size()

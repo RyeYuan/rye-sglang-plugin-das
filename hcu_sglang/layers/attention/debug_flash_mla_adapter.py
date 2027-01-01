@@ -287,6 +287,16 @@ def flash_mla_with_kvcache_entrypoint(backend: str, **kwargs):
         return torch_native_flash_mla_with_kvcache(**kwargs)
 
     assert backend == "kernel", f"unsupported backend {backend!r}"
+    k_cache = kwargs["k_cache"]
+    if k_cache.is_cuda and k_cache.shape[-1] == 584:
+        from hcu_sglang.utils.detection import get_gcn_arch
+
+        if get_gcn_arch(k_cache.device.index).split(":", 1)[0] == "gfx946":
+            from sglang.kernels.ops.attention.dsv4.triton_sparse_decode import (
+                triton_fp8_attention_fwd,
+            )
+
+            return triton_fp8_attention_fwd(**kwargs)
     if kwargs.get("extra_k_cache") is not None and kwargs["k_cache"].dtype == torch.bfloat16:
         from hcu_sglang.utils.detection import get_gcn_arch
 
